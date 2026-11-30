@@ -25,7 +25,8 @@ SKIP_SERVICE = {"driveway", "parking_aisle", "drive-through", "emergency_access"
 WAY_TAGS = ("highway", "name", "ref", "junction", "oneway", "lanes", "lanes:forward", "lanes:backward",
             "maxspeed", "maxspeed:forward", "maxspeed:backward", "maxspeed:conditional",
             "maxspeed:forward:conditional", "maxspeed:backward:conditional", "maxspeed:type",
-            "zone:maxspeed", "source:maxspeed", "width", "layer", "bridge", "tunnel", "service")
+            "zone:maxspeed", "source:maxspeed", "width", "layer", "bridge", "tunnel", "service",
+            "overtaking", "lane_markings", "turn:lanes", "turn:lanes:forward", "turn:lanes:backward")
 NODE_KINDS = {"traffic_signals", "mini_roundabout", "stop", "give_way", "crossing"}
 NODE_TAGS = ("highway", "crossing", "crossing_ref", "crossing:markings")
 
