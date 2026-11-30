@@ -19,8 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install "osmium>=3.7,<5"
@@ -28,7 +28,7 @@ jobs:
         run: curl -fsSL -o bayern.osm.pbf https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf
       - name: Build tiles
         run: python build_tiles.py bayern.osm.pbf site && du -sh site && find site -name '*.json' | wc -l
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
   deploy:
@@ -39,4 +39,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
