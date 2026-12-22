@@ -10,7 +10,9 @@ tile: {"type":"area","id":osm id,"k":kind,"g":[lat,lon,dlat,dlon,...]} in 1e-5 d
 then deltas. Buildings of a tile are one {"type":"bldgs","id":tile,"g":[n,h,x,y,dx,dy,...,n,h,...]}: per building
 the point count n, height h in metres, first point relative to the previous building's first point (the first one
 to the tile's south-west corner), then deltas; all in 1e-5 degrees, x = lat, y = lon. Rivers, streams and tree rows
-are {"type":"line","id":..,"k":"R"|"S"|"T","w":width,"g":[..]}, single trees one {"type":"trees","id":tile,"g":[..]}
+are {"type":"line","id":..,"k":"R"|"S"|"T","w":width,"g":[..]}, single trees one {"type":"trees","id":tile,"g":[..]}, street lamps
+likewise {"type":"lamps",..}; roadside barriers are lines with k N (noise barrier), G (guard rail), M (wall), H (hedge)
+and w = height
 per tile. None of them carry "geometry", so launchers older than the ground colouring skip them unread.
 
 Usage: build_tiles.py <extract.osm.pbf> <output dir>
@@ -173,12 +175,24 @@ def building_height(tags):
 
 
 WATERWAYS = {"river": ("R", 12), "canal": ("R", 8), "stream": ("S", 2.5), "ditch": ("S", 1.2)}
+# roadside barriers: kind letter, default height in metres, minimum length (garden fences are left out)
+BARRIERS = {"noise_barrier": ("N", 3.5, 0), "guard_rail": ("G", 0.8, 0), "wall": ("M", 1.8, 20), "hedge": ("H", 1.5, 20)}
 
 
 def line_record(osm_id, tags, points):
-    """River/stream/tree row as a "line" element, or None."""
+    """River/stream/tree row/roadside barrier as a "line" element, or None (w: width, for barriers height)."""
     if tags.get("natural") == "tree_row":
         kind, width = "T", 0
+    elif tags.get("barrier") in BARRIERS:
+        kind, width, min_len = BARRIERS[tags["barrier"]]
+        try:
+            width = max(.5, min(8, float(tags.get("height", "").replace("m", "").strip())))
+        except ValueError:
+            pass
+        kx = M_PER_DEG * math.cos(math.radians(points[0][0])) if points else 0
+        length = sum(math.hypot((b[0] - a[0]) * M_PER_DEG, (b[1] - a[1]) * kx) for a, b in zip(points, points[1:]))
+        if length < max(min_len, 4):
+            return None
     elif tags.get("waterway") in WATERWAYS and tags.get("tunnel") not in ("culvert", "yes"):
         kind, width = WATERWAYS[tags["waterway"]]
         try:
@@ -251,9 +265,9 @@ def buildings_record(tile, pieces):
     return json.dumps({"type": "bldgs", "id": tile[0] * 100000 + tile[1], "g": g}, separators=(",", ":"))
 
 
-def trees_record(tile, points):
-    """All single trees of a tile as one element."""
-    return json.dumps({"type": "trees", "id": tile[0] * 100000 + tile[1], "g": _encode(sorted(points))},
+def trees_record(tile, points, kind="trees"):
+    """All single trees (or street lamps: kind "lamps") of a tile as one element."""
+    return json.dumps({"type": kind, "id": tile[0] * 100000 + tile[1], "g": _encode(sorted(points))},
                       separators=(",", ":"))
 
 
@@ -267,6 +281,7 @@ class Collector:
         self.buildings = defaultdict(list)
         self.building_count = 0
         self.trees = defaultdict(list)
+        self.lamps = defaultdict(list)
         self.ways = 0
         self.nodes = 0
         self.area_count = 0
@@ -299,6 +314,10 @@ class Collector:
             lat, lon = n.location.lat, n.location.lon
             self.trees[tile_of(lat, lon)].append((lat, lon))
             return
+        if n.tags.get("highway") == "street_lamp":
+            lat, lon = n.location.lat, n.location.lon
+            self.lamps[tile_of(lat, lon)].append((lat, lon))
+            return
         kind = n.tags.get("highway")
         sign = n.tags.get("traffic_sign", "")
         extra = (n.tags.get("railway") == "level_crossing"                       # Bahnuebergang
@@ -319,7 +338,7 @@ class Collector:
         self.nodes += 1
 
     def way(self, w):
-        if "waterway" in w.tags or w.tags.get("natural") == "tree_row":
+        if "waterway" in w.tags or w.tags.get("natural") == "tree_row" or w.tags.get("barrier") in BARRIERS:
             try:
                 points = [(n.location.lat, n.location.lon) for n in w.nodes]
             except Exception:
@@ -374,6 +393,8 @@ def main():
         c.tiles[tile].append(buildings_record(tile, pieces))
     for tile, points in c.trees.items():
         c.tiles[tile].append(trees_record(tile, points))
+    for tile, points in c.lamps.items():
+        c.tiles[tile].append(trees_record(tile, points, "lamps"))
     generated = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     tiles_dir = os.path.join(out, "tiles")
     total = 0
