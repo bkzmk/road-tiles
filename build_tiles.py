@@ -5,6 +5,14 @@ Each tile is Overpass-compatible JSON ({"elements": [...]}, ways with "geometry"
 nodes with "lat"/"lon"/"tags"), so the launcher can parse it with the same code as an Overpass answer.
 Ways are written into every tile they pass through, with their full geometry.
 
+Ground areas (forest, water, meadow, farmland, built-up land) are written as compact pieces clipped to the
+tile: {"type":"area","id":osm id,"k":kind,"g":[lat,lon,dlat,dlon,...]} in 1e-5 degrees, first point absolute,
+then deltas. Buildings of a tile are one {"type":"bldgs","id":tile,"g":[n,h,x,y,dx,dy,...,n,h,...]}: per building
+the point count n, height h in metres, first point relative to the previous building's first point (the first one
+to the tile's south-west corner), then deltas; all in 1e-5 degrees, x = lat, y = lon. Rivers, streams and tree rows
+are {"type":"line","id":..,"k":"R"|"S"|"T","w":width,"g":[..]}, single trees one {"type":"trees","id":tile,"g":[..]}
+per tile. None of them carry "geometry", so launchers older than the ground colouring skip them unread.
+
 Usage: build_tiles.py <extract.osm.pbf> <output dir>
 """
 import json
@@ -14,7 +22,6 @@ import sys
 import time
 from collections import defaultdict
 
-import osmium
 
 LAT_STEP = 0.02   # ~2.2 km
 LON_STEP = 0.03   # ~2.2 km at 48° N
@@ -26,27 +33,282 @@ WAY_TAGS = ("highway", "name", "ref", "junction", "oneway", "lanes", "lanes:forw
             "maxspeed", "maxspeed:forward", "maxspeed:backward", "maxspeed:conditional",
             "maxspeed:forward:conditional", "maxspeed:backward:conditional", "maxspeed:type",
             "zone:maxspeed", "source:maxspeed", "width", "layer", "bridge", "tunnel", "service",
-            "overtaking", "lane_markings", "turn:lanes", "turn:lanes:forward", "turn:lanes:backward")
+            "overtaking", "lane_markings", "turn:lanes", "turn:lanes:forward", "turn:lanes:backward",
+            "placement", "placement:start", "placement:end",
+            "priority_road")
 NODE_KINDS = {"traffic_signals", "mini_roundabout", "stop", "give_way", "crossing"}
-NODE_TAGS = ("highway", "crossing", "crossing_ref", "crossing:markings")
+NODE_TAGS = ("barrier", "highway", "crossing", "crossing_ref", "crossing:markings", "railway", "traffic_sign", "place", "name")
+PLACES = {"city", "town", "village", "suburb", "hamlet"}
 
 
 def tile_of(lat, lon):
     return math.floor(lat / LAT_STEP), math.floor(lon / LON_STEP)
 
 
-class Collector(osmium.SimpleHandler):
+# ------------------------------------------------------------------ ground areas
+# F forest, W water, G grass/meadow/park, A farmland, B built-up land, H hole (inner ring: plain ground again)
+AREA_TAGS = (
+    ("landuse", {"forest": "F", "reservoir": "W", "basin": "W",
+                 "meadow": "G", "grass": "G", "village_green": "G", "recreation_ground": "G", "cemetery": "G",
+                 "allotments": "G", "orchard": "G", "plant_nursery": "G",
+                 "farmland": "A",
+                 "residential": "B", "commercial": "B", "retail": "B", "industrial": "B", "garages": "B",
+                 "railway": "B", "construction": "B", "brownfield": "B"}),
+    ("natural", {"wood": "F", "water": "W", "grassland": "G", "heath": "G", "scrub": "G", "wetland": "G"}),
+    ("waterway", {"riverbank": "W"}),
+    ("leisure", {"park": "G", "garden": "G", "pitch": "G", "golf_course": "G", "playground": "G"}),
+)
+SIMPLIFY_M = 4.0      # Douglas-Peucker tolerance
+MIN_AREA_M2 = 400.0   # smaller pieces are not visible from the chase camera
+EDGE = 0.00001        # tiles overlap by ~1 m so neighbouring pieces leave no hairline gap
+M_PER_DEG = 111320.0
+
+
+def area_kind(tags):
+    for key, kinds in AREA_TAGS:
+        kind = kinds.get(tags.get(key, ""))
+        if kind:
+            return kind
+    return None
+
+
+def _simplify(pts, tol, kx):
+    """Douglas-Peucker on (lat, lon) with metre scaling; keeps the first and last point."""
+    if len(pts) < 3:
+        return pts
+    keep = [False] * len(pts)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        a, b = stack.pop()
+        ay, ax = pts[a][0] * M_PER_DEG, pts[a][1] * kx
+        by, bx = pts[b][0] * M_PER_DEG, pts[b][1] * kx
+        dx, dy = bx - ax, by - ay
+        dd = dx * dx + dy * dy
+        best, at = -1.0, -1
+        for i in range(a + 1, b):
+            py, px = pts[i][0] * M_PER_DEG, pts[i][1] * kx
+            if dd == 0:
+                d = math.hypot(px - ax, py - ay)
+            else:
+                t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / dd))
+                d = math.hypot(px - ax - t * dx, py - ay - t * dy)
+            if d > best:
+                best, at = d, i
+        if best > tol:
+            keep[at] = True
+            stack.append((a, at))
+            stack.append((at, b))
+    return [p for p, k in zip(pts, keep) if k]
+
+
+def _clip(poly, lat0, lon0, lat1, lon1):
+    """Sutherland-Hodgman against the tile rectangle."""
+    def cut(points, inside, cross):
+        out = []
+        for i, cur in enumerate(points):
+            prev = points[i - 1]
+            if inside(cur):
+                if not inside(prev):
+                    out.append(cross(prev, cur))
+                out.append(cur)
+            elif inside(prev):
+                out.append(cross(prev, cur))
+        return out
+
+    def at_lat(v):
+        return lambda p, q: (v, p[1] + (q[1] - p[1]) * (v - p[0]) / (q[0] - p[0]))
+
+    def at_lon(v):
+        return lambda p, q: (p[0] + (q[0] - p[0]) * (v - p[1]) / (q[1] - p[1]), v)
+
+    for inside, cross in ((lambda p: p[0] >= lat0, at_lat(lat0)), (lambda p: p[0] <= lat1, at_lat(lat1)),
+                          (lambda p: p[1] >= lon0, at_lon(lon0)), (lambda p: p[1] <= lon1, at_lon(lon1))):
+        poly = cut(poly, inside, cross)
+        if len(poly) < 3:
+            return []
+    return poly
+
+
+def _area_m2(poly, kx):
+    s = 0.0
+    for i in range(len(poly)):
+        (a0, b0), (a1, b1) = poly[i - 1], poly[i]
+        s += (b0 * kx) * (a1 * M_PER_DEG) - (b1 * kx) * (a0 * M_PER_DEG)
+    return abs(s) / 2
+
+
+def _encode(points):
+    """[(lat, lon), ...] -> [lat, lon, dlat, dlon, ...] in 1e-5 degrees, repeated points dropped."""
+    g, last = [], None
+    for lat, lon in points:
+        q = (round(lat * 1e5), round(lon * 1e5))
+        if q == last:
+            continue
+        g.extend(q if last is None else (q[0] - last[0], q[1] - last[1]))
+        last = q
+    return g
+
+
+BUILDING_SIMPLIFY_M = 1.0
+BUILDING_MIN_M2 = 25.0
+LOW_BUILDINGS = {"garage", "garages", "shed", "carport", "hut", "roof", "kiosk", "cabin", "greenhouse", "container"}
+TALL_BUILDINGS = {"apartments": 13, "office": 14, "hospital": 16, "hotel": 15, "church": 16, "cathedral": 25,
+                  "industrial": 9, "warehouse": 9, "retail": 7, "commercial": 10, "school": 11, "university": 13,
+                  "farm_auxiliary": 7, "barn": 7, "stable": 6}
+
+
+def building_height(tags):
+    """Metres: OSM height, else levels x 3 m (+ roof), else a typical height for the building type."""
+    try:
+        return max(2, min(150, round(float(tags.get("height", "").replace("m", "").strip()))))
+    except ValueError:
+        pass
+    try:
+        return max(2, min(150, round(float(tags.get("building:levels", "")) * 3 + 1.5)))
+    except ValueError:
+        pass
+    kind = tags.get("building", "yes")
+    return 3 if kind in LOW_BUILDINGS else TALL_BUILDINGS.get(kind, 7)
+
+
+WATERWAYS = {"river": ("R", 12), "canal": ("R", 8), "stream": ("S", 2.5), "ditch": ("S", 1.2)}
+
+
+def line_record(osm_id, tags, points):
+    """River/stream/tree row as a "line" element, or None."""
+    if tags.get("natural") == "tree_row":
+        kind, width = "T", 0
+    elif tags.get("waterway") in WATERWAYS and tags.get("tunnel") not in ("culvert", "yes"):
+        kind, width = WATERWAYS[tags["waterway"]]
+        try:
+            width = max(1, min(80, float(tags.get("width", "").replace("m", "").strip())))
+        except ValueError:
+            pass
+    else:
+        return None
+    if len(points) < 2:
+        return None
+    kx = M_PER_DEG * math.cos(math.radians(points[0][0]))
+    g = _encode(_simplify(points, 2.0, kx))
+    if len(g) < 4:
+        return None
+    return json.dumps({"type": "line", "id": osm_id, "k": kind, "w": round(width, 1), "g": g}, separators=(",", ":"))
+
+
+def area_pieces(osm_id, kind, ring, height=None):
+    """Yield ((tile lat, tile lon), json) for one closed ring [(lat, lon), ...], simplified and clipped per tile."""
+    if len(ring) < 4:
+        return
+    if ring[0] == ring[-1]:
+        ring = ring[:-1]
+    kx = M_PER_DEG * math.cos(math.radians(ring[0][0]))
+    building = kind == "K"
+    if _area_m2(ring, kx) < (BUILDING_MIN_M2 if building else MIN_AREA_M2):
+        return
+    # simplify as two open halves so the closing point is kept
+    tol = BUILDING_SIMPLIFY_M if building else SIMPLIFY_M
+    half = len(ring) // 2
+    ring = _simplify(ring[:half + 1], tol, kx)[:-1] + _simplify(ring[half:] + [ring[0]], tol, kx)[:-1]
+    if len(ring) < 3:
+        return
+    lats = [p[0] for p in ring]
+    lons = [p[1] for p in ring]
+    t0, t1 = tile_of(min(lats), min(lons)), tile_of(max(lats), max(lons))
+    for la in range(t0[0], t1[0] + 1):
+        for lo in range(t0[1], t1[1] + 1):
+            piece = _clip(ring, la * LAT_STEP - EDGE, lo * LON_STEP - EDGE,
+                          (la + 1) * LAT_STEP + EDGE, (lo + 1) * LON_STEP + EDGE)
+            if len(piece) < 3 or _area_m2(piece, kx) < (BUILDING_MIN_M2 if building else MIN_AREA_M2):
+                continue
+            g = _encode(piece)
+            if len(g) >= 6:
+                record = {"type": "area", "id": osm_id, "k": kind, "g": g}
+                if height is not None:
+                    record["h"] = height
+                yield (la, lo), json.dumps(record, separators=(",", ":"))
+
+
+def building_pieces(ring, height):
+    """Yield (tile, [(lat, lon), ...]) for one building outline, simplified 1 m and clipped per tile."""
+    for tile, text in area_pieces(0, "K", ring):
+        g = json.loads(text)["g"]
+        pts, la, lo = [], 0, 0
+        for i in range(0, len(g), 2):
+            la += g[i]; lo += g[i + 1]; pts.append((la, lo))
+        yield tile, pts
+
+
+def buildings_record(tile, pieces):
+    """pieces: [(height, [(lat_e5, lon_e5), ...]), ...] -> one compact element per tile."""
+    g = []
+    px, py = round(tile[0] * LAT_STEP * 1e5), round(tile[1] * LON_STEP * 1e5)
+    for height, pts in sorted(pieces, key=lambda p: p[1][0]):
+        g += [len(pts), height, pts[0][0] - px, pts[0][1] - py]
+        px, py = pts[0]
+        for (a0, b0), (a1, b1) in zip(pts, pts[1:]):
+            g += [a1 - a0, b1 - b0]
+    return json.dumps({"type": "bldgs", "id": tile[0] * 100000 + tile[1], "g": g}, separators=(",", ":"))
+
+
+def trees_record(tile, points):
+    """All single trees of a tile as one element."""
+    return json.dumps({"type": "trees", "id": tile[0] * 100000 + tile[1], "g": _encode(sorted(points))},
+                      separators=(",", ":"))
+
+
+class Collector:
+    """Set up as an osmium.SimpleHandler subclass in main() (osmium is only needed for the weekly build)."""
     def __init__(self):
         super().__init__()
         self.tiles = defaultdict(list)
+        self.areas = defaultdict(list)
+        self.lines = defaultdict(list)
+        self.buildings = defaultdict(list)
+        self.building_count = 0
+        self.trees = defaultdict(list)
         self.ways = 0
         self.nodes = 0
+        self.area_count = 0
+
+    def area(self, a):
+        if "building" in a.tags and a.tags.get("building") != "no":
+            height = building_height(a.tags)
+            for outer in a.outer_rings():
+                for tile, pts in building_pieces([(n.lat, n.lon) for n in outer if n.location.valid()], height):
+                    self.buildings[tile].append((height, pts))
+                    self.building_count += 1
+            return
+        kind = area_kind(a.tags)
+        if not kind:
+            return
+        osm_id = a.orig_id()
+        for outer in a.outer_rings():
+            rings = [(kind, [(n.lat, n.lon) for n in outer if n.location.valid()])]
+            for inner in a.inner_rings(outer):
+                rings.append(("H", [(n.lat, n.lon) for n in inner if n.location.valid()]))
+            for k, ring in rings:
+                for tile, text in area_pieces(osm_id, k, ring):
+                    self.areas[tile].append(text)
+                    self.area_count += 1
 
     def node(self, n):
-        kind = n.tags.get("highway")
-        if kind not in NODE_KINDS or not n.location.valid():
+        if not n.location.valid():
             return
-        if kind == "crossing":  # only zebra crossings are drawn
+        if n.tags.get("natural") == "tree":
+            lat, lon = n.location.lat, n.location.lon
+            self.trees[tile_of(lat, lon)].append((lat, lon))
+            return
+        kind = n.tags.get("highway")
+        sign = n.tags.get("traffic_sign", "")
+        extra = (n.tags.get("railway") == "level_crossing"                       # Bahnuebergang
+                 or "city_limit" in sign or "DE:310" in sign or "DE:311" in sign  # Ortstafel
+                 or (n.tags.get("place") in PLACES and "name" in n.tags)          # Ortsname
+                 or n.tags.get("barrier") in ("bollard", "traffic_cone")          # Poller, Leitkegel
+                 or kind == "traffic_cone")
+        if kind not in NODE_KINDS and not extra:
+            return
+        if kind == "crossing" and not extra:  # only zebra crossings are drawn
             if not ("zebra" in (n.tags.get("crossing_ref", ""), n.tags.get("crossing", ""))
                     or "zebra" in n.tags.get("crossing:markings", "")):
                 return
@@ -57,6 +319,16 @@ class Collector(osmium.SimpleHandler):
         self.nodes += 1
 
     def way(self, w):
+        if "waterway" in w.tags or w.tags.get("natural") == "tree_row":
+            try:
+                points = [(n.location.lat, n.location.lon) for n in w.nodes]
+            except Exception:
+                return
+            text = line_record(w.id, w.tags, points)
+            if text:
+                for t in {tile_of(lat, lon) for lat, lon in points}:
+                    self.lines[t].append(text)
+            return
         kind = w.tags.get("highway")
         if kind not in HIGHWAYS:
             return
@@ -88,10 +360,20 @@ class Collector(osmium.SimpleHandler):
 
 
 def main():
+    import osmium
     source, out = sys.argv[1], sys.argv[2]
     started = time.time()
-    c = Collector()
+    handler = type("Handler", (Collector, osmium.SimpleHandler), {})
+    c = handler()
     c.apply_file(source, locations=True, idx="flex_mem")
+    for tile, items in c.areas.items():
+        c.tiles[tile].extend(items)
+    for tile, items in c.lines.items():
+        c.tiles[tile].extend(items)
+    for tile, pieces in c.buildings.items():
+        c.tiles[tile].append(buildings_record(tile, pieces))
+    for tile, points in c.trees.items():
+        c.tiles[tile].append(trees_record(tile, points))
     generated = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     tiles_dir = os.path.join(out, "tiles")
     total = 0
@@ -107,7 +389,7 @@ def main():
         lat_range = [min(lat_range[0], la), max(lat_range[1], la)]
         lon_range = [min(lon_range[0], lo), max(lon_range[1], lo)]
     index = {"format": 1, "latStep": LAT_STEP, "lonStep": LON_STEP, "generated": generated,
-             "tiles": len(c.tiles), "ways": c.ways, "nodes": c.nodes,
+             "tiles": len(c.tiles), "ways": c.ways, "nodes": c.nodes, "areas": c.area_count, "buildings": c.building_count,
              "latTiles": lat_range, "lonTiles": lon_range,
              "source": os.path.basename(source),
              "attribution": "© OpenStreetMap contributors, ODbL 1.0, https://www.openstreetmap.org/copyright"}
@@ -119,7 +401,7 @@ def main():
         f.write("<!doctype html><meta charset=utf-8><title>Road tiles</title><p>Street tiles generated from "
                 "OpenStreetMap data. © OpenStreetMap contributors, "
                 "<a href=https://www.openstreetmap.org/copyright>ODbL</a>. Generated " + generated + ".")
-    print(f"{len(c.tiles)} tiles, {c.ways} ways, {c.nodes} nodes, {total / 1e6:.1f} MB uncompressed, "
+    print(f"{len(c.tiles)} tiles, {c.ways} ways, {c.nodes} nodes, {c.area_count} area pieces, {total / 1e6:.1f} MB uncompressed, "
           f"{time.time() - started:.0f} s")
     if total > 950e6:
         sys.exit("Output exceeds the GitHub Pages site limit (1 GB)")
