@@ -37,7 +37,7 @@ WAY_TAGS = ("highway", "name", "ref", "junction", "oneway", "lanes", "lanes:forw
             "zone:maxspeed", "source:maxspeed", "width", "layer", "bridge", "tunnel", "service",
             "overtaking", "lane_markings", "turn:lanes", "turn:lanes:forward", "turn:lanes:backward",
             "placement", "placement:start", "placement:end",
-            "priority_road")
+            "priority_road", "cutting", "embankment")
 NODE_KINDS = {"traffic_signals", "mini_roundabout", "stop", "give_way", "crossing"}
 NODE_TAGS = ("barrier", "highway", "crossing", "crossing_ref", "crossing:markings", "railway", "traffic_sign", "place", "name")
 PLACES = {"city", "town", "village", "suburb", "hamlet"}
