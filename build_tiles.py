@@ -12,7 +12,8 @@ the point count n, height h in metres, first point relative to the previous buil
 to the tile's south-west corner), then deltas; all in 1e-5 degrees, x = lat, y = lon. Rivers, streams and tree rows
 are {"type":"line","id":..,"k":"R"|"S"|"T","w":width,"g":[..]}, single trees one {"type":"trees","id":tile,"g":[..]}, street lamps
 likewise {"type":"lamps",..}; roadside barriers are lines with k N (noise barrier), G (guard rail), M (wall), H (hedge)
-and w = height
+and w = height; tram tracks k Y (w = gauge) and cycle paths k C (w = width) carry "p":6, their g is in 1e-6 degrees;
+{"type":"dem",..} holds the terrain heights, see dem.py
 per tile. None of them carry "geometry", so launchers older than the ground colouring skip them unread.
 
 Usage: build_tiles.py <extract.osm.pbf> <output dir>
@@ -23,6 +24,8 @@ import os
 import sys
 import time
 from collections import defaultdict
+
+from dem import Terrain
 
 
 LAT_STEP = 0.02   # ~2.2 km
@@ -37,8 +40,12 @@ WAY_TAGS = ("highway", "name", "ref", "junction", "oneway", "lanes", "lanes:forw
             "zone:maxspeed", "source:maxspeed", "width", "layer", "bridge", "tunnel", "service",
             "overtaking", "lane_markings", "turn:lanes", "turn:lanes:forward", "turn:lanes:backward",
             "placement", "placement:start", "placement:end",
-            "priority_road", "cutting", "embankment")
-NODE_KINDS = {"traffic_signals", "mini_roundabout", "stop", "give_way", "crossing"}
+            "priority_road", "cutting", "embankment",
+            "sidewalk", "sidewalk:both", "sidewalk:left", "sidewalk:right",
+            "shoulder", "shoulder:both", "shoulder:left", "shoulder:right",
+            "cycleway", "cycleway:both", "cycleway:left", "cycleway:right",
+            "cycleway:lane", "cycleway:both:lane", "cycleway:left:lane", "cycleway:right:lane")
+NODE_KINDS = {"traffic_signals", "mini_roundabout", "stop", "give_way", "crossing", "bus_stop"}
 NODE_TAGS = ("barrier", "highway", "crossing", "crossing_ref", "crossing:markings", "railway", "traffic_sign", "place", "name")
 PLACES = {"city", "town", "village", "suburb", "hamlet"}
 
@@ -210,6 +217,44 @@ def line_record(osm_id, tags, points):
     return json.dumps({"type": "line", "id": osm_id, "k": kind, "w": round(width, 1), "g": g}, separators=(",", ":"))
 
 
+def _number(text, low, high, default):
+    try:
+        return max(low, min(high, float(text.replace("m", "").strip())))
+    except ValueError:
+        return default
+
+
+def is_cycle_path(tags):
+    kind = tags.get("highway")
+    return kind == "cycleway" or kind in ("path", "footway") and tags.get("bicycle") == "designated"
+
+
+def track_record(osm_id, tags, points):
+    """Tram track or cycle path at street level as a fine "line" element (1e-6 degrees), or None."""
+    if any(tags.get(k, "no") != "no" for k in ("bridge", "tunnel", "indoor", "covered")) or tags.get("layer", "0") != "0":
+        return None  # drawn on the ground, so nothing that passes above or below the streets
+    if tags.get("railway") in ("tram", "light_rail"):
+        if tags.get("service") in ("yard", "siding"):
+            return None
+        kind, width = "Y", _number(tags.get("gauge", "").split(";")[0], 600, 1700, 1435) / 1000
+    elif is_cycle_path(tags):
+        kind, width = "C", _number(tags.get("width", ""), 1, 5, 2.5 if tags.get("highway") != "cycleway" else 2)
+    else:
+        return None
+    if len(points) < 2:
+        return None
+    kx = M_PER_DEG * math.cos(math.radians(points[0][0]))
+    g, last = [], None
+    for lat, lon in _simplify(points, .15 if kind == "Y" else .4, kx):
+        q = (round(lat * 1e6), round(lon * 1e6))
+        if q != last:
+            g.extend(q if last is None else (q[0] - last[0], q[1] - last[1]))
+            last = q
+    if len(g) < 4:
+        return None
+    return json.dumps({"type": "line", "id": osm_id, "k": kind, "w": round(width, 3), "p": 6, "g": g}, separators=(",", ":"))
+
+
 def area_pieces(osm_id, kind, ring, height=None):
     """Yield ((tile lat, tile lon), json) for one closed ring [(lat, lon), ...], simplified and clipped per tile."""
     if len(ring) < 4:
@@ -348,6 +393,14 @@ class Collector:
                 for t in {tile_of(lat, lon) for lat, lon in points}:
                     self.lines[t].append(text)
             return
+        if w.tags.get("railway") in ("tram", "light_rail") or is_cycle_path(w.tags):
+            points = [(n.location.lat, n.location.lon) for n in w.nodes if n.location.valid()]
+            text = track_record(w.id, w.tags, points)
+            if text:
+                for t in {tile_of(lat, lon) for lat, lon in points}:
+                    self.lines[t].append(text)
+            if w.tags.get("highway") not in HIGHWAYS:
+                return
         kind = w.tags.get("highway")
         if kind not in HIGHWAYS:
             return
@@ -395,6 +448,10 @@ def main():
         c.tiles[tile].append(trees_record(tile, points))
     for tile, points in c.lamps.items():
         c.tiles[tile].append(trees_record(tile, points, "lamps"))
+    terrain = Terrain(os.path.join(out, "..", "dem-cache"))
+    print(f"terrain: {terrain.load(c.tiles, LAT_STEP, LON_STEP)} source images")
+    for tile in list(c.tiles):
+        c.tiles[tile].append(terrain.record(tile, LAT_STEP, LON_STEP))
     generated = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     tiles_dir = os.path.join(out, "tiles")
     total = 0
@@ -413,7 +470,8 @@ def main():
              "tiles": len(c.tiles), "ways": c.ways, "nodes": c.nodes, "areas": c.area_count, "buildings": c.building_count,
              "latTiles": lat_range, "lonTiles": lon_range,
              "source": os.path.basename(source),
-             "attribution": "© OpenStreetMap contributors, ODbL 1.0, https://www.openstreetmap.org/copyright"}
+             "attribution": "© OpenStreetMap contributors, ODbL 1.0, https://www.openstreetmap.org/copyright; terrain: "
+                            "Terrain Tiles (AWS), https://github.com/tilezen/joerd/blob/master/docs/attribution.md"}
     with open(os.path.join(out, "index.json"), "w", encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, indent=1)
     with open(os.path.join(out, ".nojekyll"), "w") as f:
@@ -421,7 +479,8 @@ def main():
     with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as f:
         f.write("<!doctype html><meta charset=utf-8><title>Road tiles</title><p>Street tiles generated from "
                 "OpenStreetMap data. © OpenStreetMap contributors, "
-                "<a href=https://www.openstreetmap.org/copyright>ODbL</a>. Generated " + generated + ".")
+                "<a href=https://www.openstreetmap.org/copyright>ODbL</a>. Terrain: "
+                "<a href=https://github.com/tilezen/joerd/blob/master/docs/attribution.md>Terrain Tiles</a>. Generated " + generated + ".")
     print(f"{len(c.tiles)} tiles, {c.ways} ways, {c.nodes} nodes, {c.area_count} area pieces, {total / 1e6:.1f} MB uncompressed, "
           f"{time.time() - started:.0f} s")
     if total > 950e6:

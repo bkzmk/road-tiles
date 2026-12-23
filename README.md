@@ -7,7 +7,10 @@ Weekly job that cuts the Geofabrik Bayern extract into small street tiles
 - Metadata: `index.json`
 - Contents: drivable roads (no driveways/parking aisles) with name, ref, lanes, maxspeed, oneway,
   junction, layer, bridge/tunnel, width; traffic signals, stop/give-way signs, mini roundabouts,
-  zebra crossings.
+  zebra crossings, bus stops; buildings, land use, trees, barriers, tram tracks, cycle paths; terrain heights (`dem.py`).
 
 Data © OpenStreetMap contributors, available under the
 [Open Database License](https://www.openstreetmap.org/copyright).
+
+Terrain heights: [Terrain Tiles](https://github.com/tilezen/joerd/blob/master/docs/attribution.md) on AWS
+(Mapzen/Tilezen and the elevation sources listed there).

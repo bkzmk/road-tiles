@@ -17,13 +17,13 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install "osmium>=3.7,<5"
+      - run: pip install "osmium>=3.7,<5" "pillow>=10"
       - name: Download Bayern extract
         run: curl -fsSL -o bayern.osm.pbf https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf
       - name: Build tiles
