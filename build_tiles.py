@@ -18,6 +18,7 @@ per tile. None of them carry "geometry", so launchers older than the ground colo
 
 Usage: build_tiles.py <extract.osm.pbf> <output dir>
 """
+import hashlib
 import json
 import math
 import os
@@ -431,6 +432,11 @@ class Collector:
         self.ways += 1
 
 
+def content_sum(elements):
+    """Fingerprint of a tile without its build time; the launcher computes the same over its stored file."""
+    return hashlib.sha256(elements.encode("utf-8")).hexdigest()[:16]
+
+
 def main():
     import osmium
     source, out = sys.argv[1], sys.argv[2]
@@ -455,17 +461,26 @@ def main():
     generated = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     tiles_dir = os.path.join(out, "tiles")
     total = 0
+    sums = defaultdict(dict)
     lat_range = [math.inf, -math.inf]
     lon_range = [math.inf, -math.inf]
     for (la, lo), items in c.tiles.items():
         d = os.path.join(tiles_dir, str(la))
         os.makedirs(d, exist_ok=True)
-        body = '{"generated":"' + generated + '","elements":[' + ",".join(items) + "]}"
+        elements = '"elements":[' + ",".join(items) + "]}"
+        sums[la][str(lo)] = content_sum(elements)
+        body = '{"generated":"' + generated + '",' + elements
         with open(os.path.join(d, f"{lo}.json"), "w", encoding="utf-8") as f:
             f.write(body)
         total += len(body.encode("utf-8"))
         lat_range = [min(lat_range[0], la), max(lat_range[1], la)]
         lon_range = [min(lon_range[0], lo), max(lon_range[1], lo)]
+    # One small list per tile row: the launcher reloads only tiles whose content really changed.
+    sums_dir = os.path.join(out, "sums")
+    os.makedirs(sums_dir, exist_ok=True)
+    for la, row in sums.items():
+        with open(os.path.join(sums_dir, f"{la}.json"), "w", encoding="utf-8") as f:
+            json.dump({"generated": generated, "sums": dict(sorted(row.items()))}, f, separators=(",", ":"))
     index = {"format": 1, "latStep": LAT_STEP, "lonStep": LON_STEP, "generated": generated,
              "tiles": len(c.tiles), "ways": c.ways, "nodes": c.nodes, "areas": c.area_count, "buildings": c.building_count,
              "latTiles": lat_range, "lonTiles": lon_range,
