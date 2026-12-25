@@ -1,6 +1,6 @@
 # Street tiles (Bayern)
 
-Weekly job that cuts the Geofabrik Bayern extract into small street tiles
+Monthly job that cuts the Geofabrik Bayern extract into small street tiles
 (~2.2 × 2.2 km, Overpass-compatible JSON) and publishes them on GitHub Pages.
 
 - Tile URL: `tiles/{floor(lat/0.02)}/{floor(lon/0.03)}.json`

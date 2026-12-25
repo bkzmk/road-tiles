@@ -2,7 +2,7 @@ name: Build street tiles
 
 on:
   schedule:
-    - cron: "17 3 * * 1"   # Mondays 03:17 UTC, after Geofabrik's daily extract
+    - cron: "17 3 1 * *"   # monthly, on the 1st at 03:17 UTC
   workflow_dispatch:
 
 permissions:
@@ -15,6 +15,22 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # GitHub switches schedules off after 60 days without a commit in a public repository: leave one every month.
+  # Independent of the build, so a failed build does not end the schedule.
+  keepalive:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          date -u +%Y-%m-%d > last-run.txt
+          git add last-run.txt
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Monthly run"
+          git push
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 150
